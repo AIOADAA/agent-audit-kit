@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+sample_audit_report*.html
+sample_audit_report*.json
+sample_audit*.sarif
