@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 SKIP_DIRS = {
     ".git",
@@ -201,18 +201,78 @@ STATIC_RULES: list[tuple[str, str, str, str, re.Pattern[str], str, str, str]] = 
 ]
 
 
+EXACT_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$")
+
+
+def _is_proxy_wrapped(cmd: str, args_list: list[str]) -> bool:
+    """Strictly verify documented mcp-runtime-guard proxy invocation forms."""
+    exe = Path(cmd).name.lower()
+    if exe in {"mcp-runtime-guard", "mcp-runtime-guard.exe"}:
+        return True
+    prefix = args_list[: args_list.index("--")] if "--" in args_list else args_list
+    if "proxy" not in prefix:
+        return False
+    is_python = exe in {"python", "python3", "python.exe", "python3.exe", "py", "py.exe"}
+    if not is_python:
+        return False
+    for i in range(len(prefix)):
+        if i + 1 < len(prefix) and prefix[i] == "-m" and prefix[i + 1] == "mcp_runtime_guard":
+            return True
+        if Path(prefix[i]).name.lower() == "mcp_runtime_guard.py":
+            return True
+    return False
+
+
+def _extract_unpinned_npx_pkg(args_list: list[str]) -> str | None:
+    """Return unpinned package spec if npx auto-installs without exact x.y.z version."""
+    if "-y" not in args_list and "--yes" not in args_list:
+        return None
+    pkg = None
+    i = 0
+    while i < len(args_list):
+        a = args_list[i]
+        if a in {"-p", "--package"} and i + 1 < len(args_list):
+            pkg = args_list[i + 1]
+            break
+        if a.startswith("--package="):
+            pkg = a.split("=", 1)[1]
+            break
+        if not a.startswith("-") and a != "--":
+            pkg = a
+            break
+        i += 1
+    if not pkg:
+        return None
+    if pkg.startswith("@"):
+        # Scoped package: @scope/name[@version]
+        parts = pkg.split("@")
+        if len(parts) < 3 or not EXACT_SEMVER_RE.match(parts[-1]):
+            return pkg
+        return None
+    if "@" not in pkg:
+        return pkg
+    _, ver = pkg.rsplit("@", 1)
+    return None if EXACT_SEMVER_RE.match(ver) else pkg
+
+
 def iter_workspace_files(root: Path) -> Iterable[Path]:
+    real_root = os.path.normcase(os.path.realpath(root))
     count = 0
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             p = Path(dirpath) / name
+            if p.is_symlink():
+                continue
             if p.suffix.lower() not in SCANNABLE_EXTS and p.name not in {".env", "Makefile"}:
                 continue
             try:
-                if p.stat().st_size > MAX_FILE_BYTES:
+                real_p = os.path.normcase(os.path.realpath(p))
+                if os.path.commonpath([real_p, real_root]) != real_root:
                     continue
-            except OSError:
+                if not p.is_file() or p.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except (OSError, ValueError):
                 continue
             yield p
             count += 1
@@ -312,10 +372,7 @@ def scan_mcp_config(config_path: Path, start_idx: int) -> tuple[list[Finding], i
         args_list = [str(a) for a in args] if isinstance(args, list) else []
         env = entry.get("env", {})
 
-        is_wrapped = "mcp_runtime_guard" in cmd.lower() or any(
-            "mcp_runtime_guard" in a.lower() for a in args_list
-        )
-        if not is_wrapped:
+        if not _is_proxy_wrapped(cmd, args_list):
             findings.append(
                 Finding(
                     id=f"AUD-{idx:03d}",
@@ -323,7 +380,7 @@ def scan_mcp_config(config_path: Path, start_idx: int) -> tuple[list[Finding], i
                     category="Runtime Control",
                     title=f"MCP server '{name}' is not wrapped by a stdio policy proxy",
                     location=f"{config_path.name}#mcpServers.{name}",
-                    evidence=redact_text(f"command={cmd}"),
+                    evidence=f"command={Path(cmd).name} (args omitted)",
                     standards="OWASP MCP03 · CWE-269",
                     remediation="Wrap server via `mcp-runtime-guard wrap --config <path> --all --apply`.",
                     priority="P0",
@@ -331,11 +388,10 @@ def scan_mcp_config(config_path: Path, start_idx: int) -> tuple[list[Finding], i
             )
             idx += 1
 
-        # Unpinned npx -y package check
+        # Unpinned npx -y package check (never echo raw argv to avoid leaking --password flags)
         if Path(cmd).name.lower() in {"npx", "npx.cmd"}:
-            has_yes = "-y" in args_list or "--yes" in args_list
-            pkg = next((a for a in args_list if not a.startswith("-") and a != "--"), "")
-            if has_yes and pkg and UNPINNED_NPX_RE.match(pkg) and not PINNED_PKG_RE.search(pkg):
+            bad_pkg = _extract_unpinned_npx_pkg(args_list)
+            if bad_pkg:
                 findings.append(
                     Finding(
                         id=f"AUD-{idx:03d}",
@@ -343,9 +399,9 @@ def scan_mcp_config(config_path: Path, start_idx: int) -> tuple[list[Finding], i
                         category="Supply Chain",
                         title=f"Unpinned auto-installed npm package in MCP server '{name}'",
                         location=f"{config_path.name}#mcpServers.{name}",
-                        evidence=redact_text(f"npx {' '.join(args_list[:4])}"),
+                        evidence=f"npx -y {redact_text(bad_pkg)} (args omitted)",
                         standards="OWASP LLM03 · CWE-1357",
-                        remediation=f"Pin exact version (e.g., {pkg}@<verified-version>) instead of floating npx -y.",
+                        remediation="Pin an exact semver version (e.g., pkg@1.2.3) instead of floating npx -y.",
                         priority="P0",
                     )
                 )
