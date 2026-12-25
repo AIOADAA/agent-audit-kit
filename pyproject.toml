@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-audit-kit"
-version = "1.1.0"
+version = "1.1.1"
 description = "Zero-dependency AI Agent & MCP Security Audit Report Generator (HTML print-to-PDF KO/EN + SARIF 2.1.0)"
 readme = "README.md"
 requires-python = ">=3.11"
