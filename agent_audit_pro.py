@@ -19,12 +19,15 @@ import html
 import json
 import os
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "2.0.0"
+import aak_http_sse_auditor as v210
+
+VERSION = "2.1.0"
 
 SKIP_DIRS = {
     ".git", ".venv", ".venv-verify", "venv", "node_modules", "__pycache__",
@@ -375,10 +378,12 @@ def scan_workspace(workspace: Path) -> tuple[list[Finding], int]:
     return findings, files_scanned
 
 
-def scan_mcp_config(config_path: Path, start_idx: int) -> tuple[list[Finding], int]:
+def scan_mcp_config(
+    config_path: Path, start_idx: int, *, _loaded: dict | None = None
+) -> tuple[list[Finding], int]:
     findings: list[Finding] = []
     idx = start_idx
-    data, err = _load_mcp_config(config_path)
+    data, err = (_loaded, None) if _loaded is not None else _load_mcp_config(config_path)
     cfg_label = _safe_label(config_path.name)
     if err is not None:
         findings.append(
@@ -833,18 +838,55 @@ def render_html(report: dict, lang: str = "ko") -> str:
 </div></body></html>"""
 
 
+def scan_v210(paths: list[Path], start_idx: int) -> tuple[list[Finding], int]:
+    docs = [v210.load_config(p) for p in paths]
+    rows = v210.audit_configs(docs, start_idx=start_idx)
+    out = [Finding(**row) for row in rows]
+    covered = {(f.location.partition("]")[0] + "]", f.rule_id) for f in out}
+    checked = 0
+    for number, config in enumerate(docs, 1):
+        label = f"config-{number:03d}.json"
+        for root, pos, _, entry in v210.iter_servers(config):
+            checked += 1
+            if "command" not in entry and any(k in entry for k in v210.URL_KEYS):
+                continue
+            loc = f"{label}#{root}[{pos}]"
+            legacy, _ = scan_mcp_config(
+                Path(label), 1, _loaded={"mcpServers": {"server": entry}}
+            )
+            for seq, hit in enumerate(legacy, 1):
+                rule = hit.rule_id
+                if rule == "mcp-wildcard_bind":
+                    rule = "mcp-wildcard-bind"
+                if rule in {"mcp-unpinned-npx", "mcp-wildcard-bind"}:
+                    if (loc, rule) in covered:
+                        continue
+                    covered.add((loc, rule))
+                title, evidence, where = hit.title, hit.evidence, loc
+                if rule == "mcp-plaintext-env":
+                    title = "Literal credential in the server environment"
+                    evidence, where = "credential_redacted", f"{loc}.env-hit[{seq}]"
+                if rule == "mcp-wildcard-bind":
+                    hit = dataclasses.replace(hit, asi="ASI07", standards="OWASP ASI07 · CWE-668")
+                out.append(dataclasses.replace(
+                    hit, id=f"AUD-{start_idx + len(out):03d}", rule_id=rule,
+                    title=title, evidence=evidence, location=where, artifact_path=label,
+                ))
+    return out, checked
+
+
 def run_audit(
     workspace: Path,
     client: str,
     mcp_config: Path | None = None,
     baseline_path: Path | None = None,
     probe_sandbox: bool = False,
+    extra_mcp_configs: tuple[Path, ...] = (),
 ) -> dict:
     findings, files_scanned = scan_workspace(workspace)
-    mcp_servers_checked = 0
-    if mcp_config is not None:
-        mcp_findings, mcp_servers_checked = scan_mcp_config(mcp_config, start_idx=len(findings) + 1)
-        findings.extend(mcp_findings)
+    paths = ([mcp_config] if mcp_config is not None else []) + list(extra_mcp_configs)
+    mcp_findings, mcp_servers_checked = scan_v210(paths, start_idx=len(findings) + 1)
+    findings.extend(mcp_findings)
 
     score, grade = compute_score(findings)
     counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")}
@@ -854,7 +896,8 @@ def run_audit(
         "client": client,
         "generated_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%d %H:%M UTC"),
         "workspace": str(workspace),
-        "mcp_config": str(mcp_config) if mcp_config else None,
+        "mcp_config": "config-001.json" if paths else None,
+        "mcp_config_count": len(paths),
         "files_scanned": files_scanned,
         "mcp_servers_checked": mcp_servers_checked,
         "risk_score": score,
@@ -881,9 +924,13 @@ def _atomic_write_text(dest: Path, content: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--fix-preview" in argv:
+        return v210.main(argv)
     parser = argparse.ArgumentParser(description="Generate an executive AI Agent & MCP Security Audit HTML report.")
     parser.add_argument("--workspace", required=True, type=Path)
-    parser.add_argument("--mcp-config", type=Path, default=None)
+    parser.add_argument("--mcp-config", type=Path, action="append", default=[],
+                        help="Repeat for each MCP configuration, in stable order.")
     parser.add_argument("--client", default="Client Workspace")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--lang", choices=("ko", "en"), default="ko")
@@ -898,12 +945,17 @@ def main(argv: list[str] | None = None) -> int:
     if not workspace.is_dir():
         parser.error(f"Workspace directory not found: {workspace}")
 
-    report = run_audit(
-        workspace, args.client,
-        args.mcp_config.resolve() if args.mcp_config else None,
-        baseline_path=args.baseline.resolve() if args.baseline else None,
-        probe_sandbox=args.probe_sandbox,
-    )
+    paths = list(args.mcp_config)
+    try:
+        report = run_audit(
+            workspace, args.client, paths[0] if paths else None,
+            baseline_path=args.baseline.resolve() if args.baseline else None,
+            probe_sandbox=args.probe_sandbox,
+            extra_mcp_configs=tuple(paths[1:]),
+        )
+    except v210.ConfigError:
+        print("MCP input error. No report generated.", file=sys.stderr)
+        return 1
     try:
         _atomic_write_text(args.out, render_html(report, lang=args.lang))
         if args.sarif_out:

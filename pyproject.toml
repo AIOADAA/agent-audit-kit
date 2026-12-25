@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-audit-kit"
-version = "2.0.0"
+version = "2.1.0"
 description = "Zero-dependency AI Agent & MCP Security Audit CLI (OWASP ASI01-10, KO/EN PDF HTML, SARIF 2.1.0, Baseline Diff, Guardrail Probe)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,4 +16,4 @@ dependencies = []
 agent-audit-pro = "agent_audit_pro:main"
 
 [tool.setuptools]
-py-modules = ["agent_audit_pro"]
+py-modules = ["agent_audit_pro", "aak_http_sse_auditor", "aak_fix_preview"]

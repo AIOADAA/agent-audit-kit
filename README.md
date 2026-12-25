@@ -4,8 +4,10 @@ Zero-dependency **AI Agent & MCP Security Audit Report Generator** (`agent_audit
 
 ## Features
 - **Static Workspace & Skill Audit:** Detects prompt-injection override phrases, hardcoded credentials, remote shell execution (`curl | sh`), `shell=True` / `eval()`, invisible Unicode (`Cf`/bidi) spoofing, exfiltration webhooks, unsafe deserializers, path traversal/UNC paths, and sensitive credential-store references.
-- **MCP Configuration Audit (`mcp_config.json`):** Checks whether servers are wrapped by a stdio policy proxy (`mcp-runtime-guard`), flags floating `npx -y` installs, catches plaintext secret environment keys, and warns on overly broad filesystem roots (`/`, `C:\`, `~`).
-- **Automatic Secret Redaction:** Masks secret values before writing HTML or JSON output so client audit reports never leak credentials.
+- **MCP Configuration & HTTP/SSE Audit (`v2.1.0`):** Checks both `mcpServers` and `servers` across multiple config files for stdio policy proxy wrapping (`mcp-runtime-guard`), unpinned `npx`/`uvx`, plain non-loopback `http://`, IMDS/SSRF (decimal, octal, IPv4-mapped IPv6 bypasses), hardcoded header/env/query credentials vs `${ENV_VAR}`, wildcard `0.0.0.0`/`::` binds, missing `timeout`/`maxRetries`, and cross-client server name shadowing.
+- **Non-Destructive `--fix-preview`:** Generates redacted hardened JSON templates and unified diff previews without modifying live configuration files on disk.
+- **Automatic Secret Redaction:** Masks secret values before writing HTML, JSON, SARIF 2.1.0, or diff output so client audit reports never leak credentials.
+- **Verified:** **`162 passed · Ruff 0 · Python 3.11+ stdlib only`**.
 - **Executive Print-to-PDF HTML Report:** Outputs Risk Score (`0–100`), Risk Grade (`A`–`F`), P0 remediation checklist, OWASP LLM/MCP + CWE mappings, and `@media print` styling for 1-click PDF export.
 
 ## Usage

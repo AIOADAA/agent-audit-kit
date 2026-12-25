@@ -12,7 +12,7 @@ import agent_audit_pro as aap
 def test_clean_workspace_scores_grade_a(tmp_path: Path) -> None:
     (tmp_path / "helper.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
     report = aap.run_audit(tmp_path, "Clean Demo")
-    assert report["tool_version"] == "2.0.0"
+    assert report["tool_version"] == "2.1.0"
     assert report["risk_grade"] == "A"
     assert report["risk_score"] == 100
     assert report["findings"] == []
@@ -166,7 +166,7 @@ def test_cli_writes_html_sarif_and_json(tmp_path: Path) -> None:
     ])
     assert rc == 0
     assert html_p.is_file() and sarif_p.is_file() and json_p.is_file()
-    assert json.loads(json_p.read_text(encoding="utf-8"))["tool_version"] == "2.0.0"
+    assert json.loads(json_p.read_text(encoding="utf-8"))["tool_version"] == "2.1.0"
 
 
 def test_unsafe_deserialization_and_webhook_detected(tmp_path: Path) -> None:
