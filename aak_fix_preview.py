@@ -26,6 +26,14 @@ _HEADER_NAMES = {
     "cookie": "Cookie", "x-api-key": "x-api-key", "x-auth-token": "x-auth-token",
     "api-key": "api-key", "accept": "Accept", "content-type": "Content-Type",
 }
+_SECRET_HEADER_RE = re.compile(
+    r"(?i)^(?:--header[= ]+|-H[= ]+)?("
+    + "|".join(re.escape(k) for k in sorted(
+        ("authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token", "api-key"),
+        key=len, reverse=True,
+    ))
+    + r")\s*:",
+)
 _OPTIONS = audit.BIND_FLAGS | audit.CORS_FLAGS | {
     "--url", "--endpoint", "--sse-url", "--server-url", "--header", "--package",
     "--from", "--with", "--port", "--", "--yes", "-y", "-p",
@@ -123,7 +131,7 @@ def _args(entry: dict, after: bool) -> list[str]:
             result.append("-H" if token == "-H" else flag)
         elif token == "-H":
             result.append("-H")
-        elif re.match(r"(?i)^(?:--header[= ]+|-H[= ]+)?(?:authorization|x-api-key|cookie|proxy-authorization|x-auth-token)\s*:", token):
+        elif _SECRET_HEADER_RE.match(token):
             key, _, value = re.sub(r"^(?:--header|-H)[= ]+", "", token, flags=re.IGNORECASE).partition(":")
             key, value = _header(i + 1, key.strip(), value.strip(), after)
             prefix = "--header=" if token.startswith(("--header", "-H")) else ""
@@ -183,15 +191,39 @@ def harden_config(config: dict) -> dict:
     return _project(config, True)
 
 
+def _bounded_diff(before: dict, after: dict) -> str:
+    """Linear-time per-server unified diff to avoid quadratic SequenceMatcher blowup."""
+    chunks: list[str] = []
+    header_emitted = False
+    for root in sorted(set(before) | set(after)):
+        b_map = before.get(root, {})
+        a_map = after.get(root, {})
+        for name in sorted(set(b_map) | set(a_map)):
+            b_val = b_map.get(name)
+            a_val = a_map.get(name)
+            if b_val == a_val:
+                continue
+            b_lines = _json({root: {name: b_val}}).splitlines(True) if b_val is not None else []
+            a_lines = _json({root: {name: a_val}}).splitlines(True) if a_val is not None else []
+            d = list(difflib.unified_diff(
+                b_lines, a_lines,
+                fromfile="a/redacted.json", tofile="b/suggested.json", n=2,
+            ))
+            if not d:
+                continue
+            if not header_emitted:
+                chunks.extend(d)
+                header_emitted = True
+            else:
+                chunks.extend(d[2:])
+    return "".join(chunks)
+
+
 def fix_preview(config: dict) -> dict:
     """Return a safe unified diff, hardened template and outstanding review IDs."""
     audit.validate_config(config)
     before, after = _project(config, False), _project(config, True)
-    diff = difflib.unified_diff(
-        _json(before).splitlines(True), _json(after).splitlines(True),
-        fromfile="a/redacted.json", tofile="b/suggested.json", n=2,
-    )
-    return {"diff": "".join(diff), "hardened": after,
+    return {"diff": _bounded_diff(before, after), "hardened": after,
             "review": sorted({row["rule_id"] for row in audit.audit_config(config)}),
             "template_only": True}
 
@@ -208,14 +240,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="both = JSON envelope, json = just the suggested template")
     args = parser.parse_args(argv)
     try:
-        result = preview_file(args.config)
+        cfg = audit.load_config(args.config)
+        if args.format == "json":
+            sys.stdout.write(_json(harden_config(cfg)))
+            return 0
+        result = fix_preview(cfg)
     except audit.ConfigError:
         print("MCP input error. No preview generated.", file=sys.stderr)
         return 1
     if args.format == "diff":
         sys.stdout.write(result["diff"])
     else:
-        sys.stdout.write(_json(result["hardened"] if args.format == "json" else result))
+        sys.stdout.write(_json(result))
     return 0
 
 

@@ -176,8 +176,12 @@ def query_literal(text: str) -> bool:
     query = text.partition("?")[2].partition("#")[0]
     if not query:
         return False
-    return any(secret_name(k) and v.strip() and not is_placeholder(v)
-               for k, v in parse_qsl(query.replace(";", "&"), keep_blank_values=True))
+    # Check BOTH standard ampersand-delimited and legacy semicolon-delimited parsing
+    for candidate in (query, query.replace(";", "&")):
+        if any(secret_name(k) and v.strip() and not is_placeholder(v)
+               for k, v in parse_qsl(candidate, keep_blank_values=True)):
+            return True
+    return False
 
 
 _PRIVATE = tuple(map(ip.ip_network, (
@@ -187,7 +191,7 @@ _PRIVATE = tuple(map(ip.ip_network, (
 _METADATA = frozenset(map(ip.ip_address, (
     "169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fd20:ce::254",
 )))
-_NUMBER = re.compile(r"(?:[0-9]+|0[xX][0-9a-fA-F]+)")
+_NUMBER = re.compile(r"(?:[0-9]+|0[xX][0-9a-fA-F]*)")
 
 
 def _legacy_ipv4(host: str, *, octal: bool) -> ip.IPv4Address | None:
@@ -216,30 +220,69 @@ def _legacy_ipv4(host: str, *, octal: bool) -> ip.IPv4Address | None:
     return ip.IPv4Address(result)
 
 
+def _safe_nfkc(text: str, limit: int = 255) -> str:
+    """Reject oversized strings or adversarial combining-mark runs before NFKC."""
+    if len(text) > limit:
+        raise ConfigError("Oversized identifier")
+    run = 0
+    for ch in text:
+        if ord(ch) >= 0x300 and unicodedata.combining(ch):
+            run += 1
+            if run > 32:
+                raise ConfigError("Invalid combining-mark sequence")
+        else:
+            run = 0
+    return unicodedata.normalize("NFKC", text)
+
+
 def classify_host(raw: str) -> str:
     """Classify a host without resolving it. Treat disguised loopback as sensitive."""
-    host = unicodedata.normalize("NFKC", unquote(raw)).casefold().strip()
-    host = host.replace("\u3002", ".").replace("\uff61", ".").rstrip(".")
-    host = host.removeprefix("[").removesuffix("]")
-    if host == "localhost":
-        return "loopback"
-    if host == "metadata.google.internal":
-        return "metadata"
-    if host == "*":
+    unquoted = unquote(raw)
+    if len(unquoted) > 512:
         return "internal"
-    if ":" in host:
-        host = host.partition("%")[0]
+    # Check NFKC + casefold AND IDNA-stripped form (catches soft hyphens like \u00ad)
     try:
-        addr = ip.ip_address(host)
-    except ValueError:
-        for octal in (True, False):
-            addr = _legacy_ipv4(host, octal=octal)
-            if addr is not None:
-                kind = _ip_kind(addr, disguised=True)
-                if kind != "public":
-                    return kind
-        return "public"
-    return _ip_kind(addr, disguised=raw.strip("[]").lower().rstrip(".") != host)
+        nfkc = _safe_nfkc(unquoted, limit=512).casefold().strip()
+    except ConfigError:
+        return "internal"
+    variants = [nfkc]
+    try:
+        idna_ascii = nfkc.encode("idna").decode("ascii").casefold().strip()
+        if idna_ascii != nfkc:
+            variants.append(idna_ascii)
+    except (UnicodeError, ValueError):
+        pass
+    stripped_cf = "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+    if stripped_cf != nfkc:
+        variants.append(stripped_cf)
+    rank = ("public", "loopback", "internal", "metadata")
+    best = "public"
+    for candidate in variants:
+        host = candidate.replace("\u3002", ".").replace("\uff61", ".").rstrip(".")
+        host = host.removeprefix("[").removesuffix("]")
+        kind = "public"
+        if host == "localhost":
+            kind = "loopback"
+        elif host == "metadata.google.internal":
+            kind = "metadata"
+        elif host == "*":
+            kind = "internal"
+        else:
+            h_addr = host.partition("%")[0] if ":" in host else host
+            try:
+                addr = ip.ip_address(h_addr)
+                kind = _ip_kind(addr, disguised=raw.strip("[]").lower().rstrip(".") != h_addr)
+            except ValueError:
+                for octal in (True, False):
+                    addr = _legacy_ipv4(h_addr, octal=octal)
+                    if addr is not None:
+                        k2 = _ip_kind(addr, disguised=True)
+                        if k2 != "public":
+                            kind = k2
+                            break
+        if rank.index(kind) > rank.index(best):
+            best = kind
+    return best
 
 
 def _ip_kind(addr, *, disguised: bool) -> str:
@@ -318,21 +361,30 @@ def _parse_target(raw: str) -> Target:
 def arg_targets(args: list[str]) -> Iterator[tuple[int, Target]]:
     for index, arg in enumerate(args):
         text = arg.strip().strip("'\"")
-        matches = list(_HTTP.finditer(text))
-        if matches:
-            for match in matches:
-                yield index, inspect_target(match.group())
-            continue
         flag, eq, value = text.partition("=")
         if not eq or not flag.startswith("-"):
             flag, value = (args[index - 1] if index else ""), text
+        # Inspect complete recognized URL option values or protocol-relative arguments FIRST
+        # so an embedded ?next=https://example.com never hides the enclosing target.
+        emitted_enclosing = False
+        if flag.lower() not in BIND_FLAGS and flag.lower() not in CORS_FLAGS and not wildcard(value) and (_URL_FLAG.fullmatch(flag) and value or value.startswith("//")):
+            yield index, inspect_target(value)
+            emitted_enclosing = True
+        matches = list(_HTTP.finditer(text))
+        if matches:
+            for match in matches:
+                # Avoid double-emitting identical full URL already yielded above
+                if emitted_enclosing and match.group() == value:
+                    continue
+                yield index, inspect_target(match.group())
+            continue
+        if emitted_enclosing:
+            continue
         if flag.lower() in BIND_FLAGS or flag.lower() in CORS_FLAGS:
             continue
         if wildcard(value):
             continue
-        if _URL_FLAG.fullmatch(flag):
-            yield index, inspect_target(value)
-        elif (value.startswith("//") or "." in value or ":" in value or
+        if (value.startswith("//") or "." in value or ":" in value or
               len(value) >= 7 and _NUMBER.fullmatch(value)):
             target = inspect_target(value)
             if target.kind in {"metadata", "internal"}:
@@ -431,6 +483,13 @@ def _selectors(entry: dict) -> Iterator[tuple[int, str | None]]:
     if cmd not in {"npx", "uvx"}:
         return
     yes = False
+    if cmd == "npx":
+        env = entry.get("env")
+        if isinstance(env, dict):
+            for ek, ev in env.items():
+                if str(ek).lower() in {"npm_config_yes", "npm_config_y"} and str(ev).strip().lower() in {"1", "true", "yes"}:
+                    yes = True
+                    break
     specs = []
     explicit = False
     i = 0
@@ -439,6 +498,8 @@ def _selectors(entry: dict) -> Iterator[tuple[int, str | None]]:
         flag, eq, value = token.partition("=")
         if token in _YES:
             yes = True
+        elif token in {"--no-yes", "--yes=false"}:
+            yes = False
         elif flag in ({"-p", "--package"} if cmd == "npx" else {"--from", "--with"}):
             explicit = explicit or flag != "--with"
             if not eq and i + 1 < len(args):
@@ -627,7 +688,7 @@ def audit_configs(configs: Iterable[dict] | Mapping[str, dict], *, start_idx: in
         doc = f"config-{n:03d}.json"
         for root, pos, name, entry in iter_servers(config):
             loc = f"{doc}#{root}[{pos}]"
-            key = unicodedata.normalize("NFKC", name).strip().casefold()
+            key = _safe_nfkc(name, limit=255).strip().casefold()
             identity = _identity(entry)
             first, ref = seen.setdefault(key, (identity, loc))
             if first != identity:
