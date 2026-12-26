@@ -39,6 +39,8 @@ SCANNABLE_EXTS = {
 }
 MAX_FILE_BYTES = 512 * 1024
 MAX_FILES = 2000
+MAX_FINDINGS_PER_FILE = 250
+MAX_TOTAL_FINDINGS = 2000
 
 SECRET_ENV_RE = re.compile(r"(?:API[_-]?KEY|TOKEN|PASSWORD|SECRET|CREDENTIAL)", re.IGNORECASE)
 PLACEHOLDER_VAL_RE = re.compile(
@@ -339,7 +341,7 @@ def _is_plaintext_secret_env(k: object, v: object) -> bool:
     return bool(sv and not INDIRECT_ENV_RE.fullmatch(sv) and not PLACEHOLDER_VAL_RE.fullmatch(sv))
 
 
-def iter_workspace_files(root: Path) -> Iterable[Path]:
+def iter_workspace_files(root: Path, *, _state: dict | None = None) -> Iterable[Path]:
     real_root = os.path.normcase(os.path.realpath(root))
     count = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
@@ -354,26 +356,54 @@ def iter_workspace_files(root: Path) -> Iterable[Path]:
                 real_p = os.path.normcase(os.path.realpath(p))
                 if os.path.commonpath([real_p, real_root]) != real_root:
                     continue
-                if not p.is_file() or p.stat().st_size > MAX_FILE_BYTES:
+                if not p.is_file():
+                    continue
+                if p.stat().st_size > MAX_FILE_BYTES:
+                    if _state is not None:
+                        _state["skipped_oversized"] = _state.get("skipped_oversized", 0) + 1
                     continue
             except (OSError, ValueError):
+                if _state is not None:
+                    _state["skipped_unreadable"] = _state.get("skipped_unreadable", 0) + 1
                 continue
+            if count >= MAX_FILES:
+                if _state is not None:
+                    _state["files_truncated"] = True
+                    _state["omitted_files"] = _state.get("omitted_files", 0) + 1
+                return
             yield p
             count += 1
-            if count >= MAX_FILES:
-                return
 
 
-def scan_workspace(workspace: Path) -> tuple[list[Finding], int]:
+def scan_workspace_with_meta(
+    workspace: Path,
+    *,
+    max_findings_per_file: int | None = None,
+    max_total_findings: int | None = None,
+) -> tuple[list[Finding], int, dict]:
+    per_file_cap = MAX_FINDINGS_PER_FILE if max_findings_per_file is None else max_findings_per_file
+    total_cap = MAX_TOTAL_FINDINGS if max_total_findings is None else max_total_findings
     findings: list[Finding] = []
     files_scanned = 0
     idx = 1
-    for path in iter_workspace_files(workspace):
+    total_hits = 0
+    truncated_hits = 0
+    max_rank = 0
+    counts_all = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    iter_state: dict = {
+        "files_truncated": False,
+        "omitted_files": 0,
+        "skipped_oversized": 0,
+        "skipped_unreadable": 0,
+    }
+    for path in iter_workspace_files(workspace, _state=iter_state):
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
+            iter_state["skipped_unreadable"] += 1
             continue
         files_scanned += 1
+        file_retained = 0
         rel = path.relative_to(workspace).as_posix()
         for lineno, line in enumerate(text.splitlines(), start=1):
             for rule_id, sev, cat, title, pat, std, rem, prio, asi, fixed_ev in STATIC_RULES:
@@ -384,6 +414,12 @@ def scan_workspace(workspace: Path) -> tuple[list[Finding], int]:
                     matched = m.group(0).strip("\"'")
                     if PLACEHOLDER_VAL_RE.fullmatch(matched):
                         continue
+                total_hits += 1
+                counts_all[sev] = counts_all.get(sev, 0) + 1
+                max_rank = max(max_rank, SEVERITY_RANK.get(sev, 0))
+                if file_retained >= per_file_cap or len(findings) >= total_cap:
+                    truncated_hits += 1
+                    continue
                 findings.append(
                     Finding(
                         id=f"AUD-{idx:03d}", rule_id=rule_id, severity=sev, category=cat,
@@ -393,6 +429,28 @@ def scan_workspace(workspace: Path) -> tuple[list[Finding], int]:
                     )
                 )
                 idx += 1
+                file_retained += 1
+    rank_to_sev = {v: k for k, v in SEVERITY_RANK.items()}
+    meta = {
+        "incomplete": bool(
+            iter_state["files_truncated"]
+            or iter_state["skipped_oversized"]
+            or iter_state["skipped_unreadable"]
+        ),
+        "files_truncated": bool(iter_state["files_truncated"]),
+        "omitted_files_detected": int(iter_state["omitted_files"]),
+        "skipped_oversized": int(iter_state["skipped_oversized"]),
+        "skipped_unreadable": int(iter_state["skipped_unreadable"]),
+        "total_rule_hits": total_hits,
+        "findings_truncated": truncated_hits,
+        "max_severity_seen": rank_to_sev.get(max_rank),
+        "all_severity_counts": counts_all,
+    }
+    return findings, files_scanned, meta
+
+
+def scan_workspace(workspace: Path) -> tuple[list[Finding], int]:
+    findings, files_scanned, _ = scan_workspace_with_meta(workspace)
     return findings, files_scanned
 
 
@@ -744,6 +802,7 @@ def render_sarif(report: dict) -> dict:
                 "informationUri": "https://github.com/AIOADAA/agent-audit-kit",
                 "rules": list(rules_map.values()),
             }},
+            "properties": report.get("scan_metadata", {}),
             "results": results,
         }],
     }
@@ -763,6 +822,16 @@ def render_html(report: dict, lang: str = "ko") -> str:
         for aid in ASI_IDS
     )
     diff_section = ""
+    if (meta := report.get("scan_metadata")) and (meta.get("incomplete") or meta.get("findings_truncated")):
+        diff_section += (
+            f"<section><h2>Scan Coverage Warning</h2><p class='meta'>"
+            f"Incomplete: <strong>{bool(meta.get('incomplete'))}</strong> · "
+            f"Files truncated: <strong>{bool(meta.get('files_truncated'))}</strong> · "
+            f"Oversized skipped: <strong>{int(meta.get('skipped_oversized', 0))}</strong> · "
+            f"Unreadable skipped: <strong>{int(meta.get('skipped_unreadable', 0))}</strong> · "
+            f"Finding details truncated: <strong>{int(meta.get('findings_truncated', 0))}</strong>"
+            f"</p></section>"
+        )
     if report.get("baseline_diff"):
         bd = report["baseline_diff"]
         err_note = f" · <strong>Error: {html.escape(bd['error'])}</strong>" if bd.get("error") else ""
@@ -901,13 +970,27 @@ def run_audit(
     probe_sandbox: bool = False,
     extra_mcp_configs: tuple[Path, ...] = (),
 ) -> dict:
-    findings, files_scanned = scan_workspace(workspace)
+    findings, files_scanned, scan_meta = scan_workspace_with_meta(workspace)
     paths = ([mcp_config] if mcp_config is not None else []) + list(extra_mcp_configs)
     mcp_findings, mcp_servers_checked = scan_v210(paths, start_idx=len(findings) + 1)
     findings.extend(mcp_findings)
 
     score, grade = compute_score(findings)
     counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")}
+    # Reflect truncated static hits in aggregate severity counts & max severity seen.
+    all_static = scan_meta.get("all_severity_counts") or {}
+    agg_counts = {
+        sev: max(counts.get(sev, 0), int(all_static.get(sev, 0)) + sum(1 for f in mcp_findings if f.severity == sev))
+        for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+    }
+    max_sev_seen = scan_meta.get("max_severity_seen")
+    max_rank_seen = SEVERITY_RANK.get(max_sev_seen or "", 0)
+    for mf in mcp_findings:
+        if SEVERITY_RANK.get(mf.severity, 0) > max_rank_seen:
+            max_rank_seen = SEVERITY_RANK[mf.severity]
+            max_sev_seen = mf.severity
+    scan_meta["max_severity_seen"] = max_sev_seen
+    scan_meta["aggregate_severity_counts"] = agg_counts
     f_dicts = [dataclasses.asdict(f) for f in findings]
     report: dict = {
         "tool_version": VERSION,
@@ -921,6 +1004,7 @@ def run_audit(
         "risk_score": score,
         "risk_grade": grade,
         "severity_counts": counts,
+        "scan_metadata": scan_meta,
         "asi_summary": compute_asi_summary(findings),
         "optional_engines": {"skill_audit_guard": False, "mcp_runtime_guard": False, "mode": "isolated-static"},
         "findings": f_dicts,
@@ -995,7 +1079,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WRITE_ERROR: {exc}", flush=True)
         return 1
     print(f"REPORT_WRITTEN: {args.out} (v{VERSION}, lang={args.lang}, grade={report['risk_grade']}, score={report['risk_score']}, findings={len(report['findings'])})")
-    return 2 if check_fail_on(report["findings"], args.fail_on) else 0
+    meta = report.get("scan_metadata") or {}
+    if args.fail_on != "none":
+        if meta.get("incomplete"):
+            return 2
+        threshold = SEVERITY_RANK[args.fail_on.upper()]
+        max_seen = SEVERITY_RANK.get(meta.get("max_severity_seen") or "", 0)
+        if max_seen >= threshold or check_fail_on(report["findings"], args.fail_on):
+            return 2
+        return 0
+    return 0
 
 
 if __name__ == "__main__":
