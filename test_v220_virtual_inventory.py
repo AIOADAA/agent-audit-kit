@@ -36,3 +36,17 @@ def test_config_overlay_and_exact_pin() -> None:
     assert check_exact_pin("01.2.3").reason == "PIN_REQUIRED"
     assert check_exact_pin("1.2.3", locked_version="1.2.4").reason == "PIN_MISMATCH"
     assert check_exact_pin("1.2.3", locked_version="1.2.3").outcome == "PASS"
+
+
+def test_wave6_regressions_trie_eloop_prefix_and_superscript_device() -> None:
+    # Recursive self-loop symlink & nonexistent intermediate rejected
+    assert validate_virtual_archive(["safe"], "loop", "loop/../safe").outcome == "BLOCK"
+    assert validate_virtual_archive(["safe"], "loop", "missing/../safe").outcome == "BLOCK"
+    # Symlink colliding with implied dir or existing file rejected
+    assert validate_virtual_archive(["safe", "victim/data"], "victim", "safe").outcome == "BLOCK"
+    assert validate_virtual_archive(["safe", "victim"], "victim", "safe").outcome == "BLOCK"
+    # Implicit directory casefold collision rejected
+    assert validate_virtual_archive(["A", "a/child"]).outcome == "BLOCK"
+    # Windows superscript reserved device names rejected
+    assert validate_virtual_archive(["COM\u00b9.txt"]).outcome == "BLOCK"
+    assert validate_virtual_archive(["LPT\u00b2"]).outcome == "BLOCK"
