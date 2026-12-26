@@ -205,7 +205,12 @@ def _parse_proxy_wrapper(cmd: str, args_list: list[str]) -> tuple[bool, str, lis
             i += 1
         if i + 2 < len(args_list) and args_list[i] == "-m" and args_list[i + 1] == "mcp_runtime_guard" and args_list[i + 2] == "proxy":
             tail = args_list[i + 3 :]
-        elif i + 1 < len(args_list) and Path(args_list[i]).name.lower() == "mcp_runtime_guard.py" and args_list[i + 1] == "proxy":
+        elif (
+            i + 1 < len(args_list)
+            and not args_list[i].startswith("-")
+            and Path(args_list[i]).name.lower() == "mcp_runtime_guard.py"
+            and args_list[i + 1] == "proxy"
+        ):
             tail = args_list[i + 2 :]
     if tail is not None and "--" in tail:
         sep = tail.index("--")
@@ -283,7 +288,20 @@ def _find_isolation_issues(cmd: str, args_list: list[str]) -> list[str]:
                 issues.append("docker_root_mount")
         elif a.startswith("--mount=") and re.search(r"(?:^|,)(?:source|src)=(?:/|C:\\|C:/)(?:,|$)", a.split("=", 1)[1], re.IGNORECASE):
             issues.append("docker_root_mount")
-    if exe in {"docker", "docker.exe"} and "--privileged" in args_list:
+        if a in {"-p", "--publish"} and i + 1 < len(args_list):
+            pub = args_list[i + 1].lower()
+            if pub.startswith(("0.0.0.0:", "[::]:", ":::")):
+                issues.append("wildcard_bind")
+        elif a.startswith(("--publish=", "-p=")):
+            pub = a.split("=", 1)[1].lower()
+            if pub.startswith(("0.0.0.0:", "[::]:", ":::")):
+                issues.append("wildcard_bind")
+        elif re.match(r"^-p(?:0\.0\.0\.0|\[::\]):", al):
+            issues.append("wildcard_bind")
+    if exe in {"docker", "docker.exe"} and any(
+        a == "--privileged" or a.lower() in {"--privileged=true", "--privileged=1"}
+        for a in args_list
+    ):
         issues.append("docker_privileged")
     return sorted(set(issues))
 
@@ -915,12 +933,23 @@ def run_audit(
 
 
 def _atomic_write_text(dest: Path, content: str) -> None:
+    import tempfile
+
     if dest.is_symlink():
         raise OSError(f"Refusing to write through symlink: {dest.name}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, dest)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
