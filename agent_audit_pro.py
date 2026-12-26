@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 import aak_http_sse_auditor as v210
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 SKIP_DIRS = {
     ".git", ".venv", ".venv-verify", "venv", "node_modules", "__pycache__",
