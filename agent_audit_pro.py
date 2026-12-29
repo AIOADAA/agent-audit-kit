@@ -27,7 +27,8 @@ from urllib.parse import quote
 
 import aak_http_sse_auditor as v210
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
+MAX_BASELINE_BYTES = 4 * 1024 * 1024
 
 SKIP_DIRS = {
     ".git", ".venv", ".venv-verify", "venv", "node_modules", "__pycache__",
@@ -344,7 +345,12 @@ def _is_plaintext_secret_env(k: object, v: object) -> bool:
 def iter_workspace_files(root: Path, *, _state: dict | None = None) -> Iterable[Path]:
     real_root = os.path.normcase(os.path.realpath(root))
     count = 0
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def onerror(_error: OSError) -> None:
+        if _state is not None:
+            _state["skipped_unreadable"] = _state.get("skipped_unreadable", 0) + 1
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
             p = Path(dirpath) / name
@@ -614,14 +620,32 @@ def scan_mcp_config(
 
 def run_probe_sandbox(config_path: Path | None) -> list[dict]:
     """Offline deterministic MCP policy matrix (5 checks on effective child argv, 0 subprocesses)."""
-    if config_path is None:
-        return []
-    data, err = _load_mcp_config(config_path)
-    if err is not None:
-        return [{"check": "valid_mcp_json", "status": "FAIL", "detail": err}]
-    servers = data.get("mcpServers")
-    if not isinstance(servers, dict) or not servers:
-        return [{"check": "valid_mcp_json", "status": "PASS", "detail": "No mcpServers entries defined"}]
+    try:
+        docs = [] if config_path is None else [v210.load_config(config_path)]
+    except v210.ConfigError:
+        return [{"check": "valid_mcp_json", "status": "FAIL", "detail": "Invalid MCP configuration"}]
+    return _probe_documents(docs)[0]
+
+
+def _probe_documents(docs: list[dict]) -> tuple[list[dict], list[dict]]:
+    results, coverage = [], []
+    for number, doc in enumerate(docs, 1):
+        groups = {root: {} for root in v210.ROOTS if root in doc}
+        for root, _, name, entry in v210.iter_servers(doc):
+            groups[root][name] = entry
+        for root, servers in groups.items():
+            source = {"config": f"config-{number:03d}.json", "root": root}
+            rows, performed = _probe_servers(servers)
+            coverage.append({**source, "target_count": len(doc[root]), "performed_count": performed})
+            results.extend({**source, **row} for row in rows)
+    if not docs:
+        results.append({"check": "probe_sandbox", "status": "SKIP", "detail": "No MCP configuration supplied"})
+    return results, coverage
+
+
+def _probe_servers(servers: dict) -> tuple[list[dict], int]:
+    if not servers:
+        return [{"check": "probe_sandbox", "status": "SKIP", "detail": "No servers defined"}], 0
 
     checks: dict[str, list[str]] = {
         "proxy_wrapped": [],
@@ -630,7 +654,9 @@ def run_probe_sandbox(config_path: Path | None) -> list[dict]:
         "env_var_indirection": [],
         "no_host_bind_or_root_mount": [],
     }
+    performed = 0
     for name, entry in servers.items():
+        performed += 1
         sname = _safe_label(str(name))
         if not isinstance(entry, dict):
             checks["proxy_wrapped"].append(sname)
@@ -660,11 +686,15 @@ def run_probe_sandbox(config_path: Path | None) -> list[dict]:
             "detail": "Syntactically compliant (runtime unverified)" if not failed else f"Failed: {', '.join(failed)}",
         }
         for k, failed in checks.items()
-    ]
+    ], performed
 
 
 def compute_score(findings: list[Finding]) -> tuple[int, str]:
-    penalty = sum(SEVERITY_WEIGHTS.get(f.severity, 2) for f in findings)
+    return _score_counts(Counter(f.severity for f in findings))
+
+
+def _score_counts(counts: dict[str, int]) -> tuple[int, str]:
+    penalty = sum(SEVERITY_WEIGHTS.get(sev, 2) * count for sev, count in counts.items())
     score = max(0, 100 - min(100, penalty))
     grade = "A" if score >= 90 else ("B" if score >= 80 else ("C" if score >= 65 else ("D" if score >= 50 else "F")))
     return score, grade
@@ -686,12 +716,14 @@ def compute_baseline_diff(current_findings: list[dict], baseline_path: Path) -> 
     if not baseline_path.is_file():
         return {"baseline_file": _safe_label(baseline_path.name), "error": "missing_baseline_file", "new_count": 0, "fixed_count": 0, "unchanged_count": 0}
     try:
-        base_data = json.loads(baseline_path.read_text(encoding="utf-8"))
-        if not isinstance(base_data, dict) or not isinstance(base_data.get("findings"), list):
+        with baseline_path.open("rb") as stream:
+            base_data = v210.load_strict_json(stream.read(MAX_BASELINE_BYTES + 1), MAX_BASELINE_BYTES)
+        if (not isinstance(base_data, dict) or not isinstance(base_data.get("findings"), list)
+                or not all(isinstance(item, dict) for item in base_data["findings"])):
             raise TypeError("invalid_baseline_schema")
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         return {"baseline_file": _safe_label(baseline_path.name), "error": "invalid_baseline_json", "new_count": 0, "fixed_count": 0, "unchanged_count": 0}
-    prev_c = Counter(_finding_key(f) for f in base_data["findings"] if isinstance(f, dict))
+    prev_c = Counter(_finding_key(f) for f in base_data["findings"])
     curr_c = Counter(_finding_key(f) for f in current_findings)
     new_c = curr_c - prev_c
     fixed_c = prev_c - curr_c
@@ -812,7 +844,8 @@ def render_html(report: dict, lang: str = "ko") -> str:
     t = I18N.get(lang, I18N["ko"])
     grade = str(report["risk_grade"])
     grade_color = {"A": "#0f766e", "B": "#1d4ed8", "C": "#b45309", "D": "#c2410c", "F": "#b91c1c"}.get(grade, "#334155")
-    counts = report["severity_counts"]
+    meta = report.get("scan_metadata") or {}
+    counts = meta.get("aggregate_severity_counts") or report["severity_counts"]
     asi_summary = report.get("asi_summary") or {}
     valid_sevs = {"critical", "high", "medium", "low"}
 
@@ -822,8 +855,9 @@ def render_html(report: dict, lang: str = "ko") -> str:
         for aid in ASI_IDS
     )
     diff_section = ""
-    if (meta := report.get("scan_metadata")) and (meta.get("incomplete") or meta.get("findings_truncated")):
-        diff_section += (
+    coverage_section = ""
+    if meta.get("incomplete") or meta.get("findings_truncated"):
+        coverage_section = (
             f"<section><h2>Scan Coverage Warning</h2><p class='meta'>"
             f"Incomplete: <strong>{bool(meta.get('incomplete'))}</strong> · "
             f"Files truncated: <strong>{bool(meta.get('files_truncated'))}</strong> · "
@@ -834,17 +868,19 @@ def render_html(report: dict, lang: str = "ko") -> str:
         )
     if report.get("baseline_diff"):
         bd = report["baseline_diff"]
-        err_note = f" · <strong>Error: {html.escape(bd['error'])}</strong>" if bd.get("error") else ""
+        if bd.get("error"):
+            summary = f"<strong>Baseline comparison unavailable: {html.escape(bd['error'])}</strong>"
+        else:
+            summary = (f"New: <strong>{int(bd['new_count'])}</strong> · Fixed: <strong>{int(bd['fixed_count'])}</strong> · "
+                       f"Unchanged: <strong>{int(bd['unchanged_count'])}</strong>")
         diff_section = (
             f"<section><h2>{t['diff_head']}</h2><p class='meta'>"
-            f"Baseline: <code>{html.escape(bd['baseline_file'])}</code> · "
-            f"New: <strong>{int(bd['new_count'])}</strong> · Fixed: <strong>{int(bd['fixed_count'])}</strong> · "
-            f"Unchanged: <strong>{int(bd['unchanged_count'])}</strong>{err_note}</p></section>"
+            f"Baseline: <code>{html.escape(bd['baseline_file'])}</code> · {summary}</p></section>"
         )
     probe_section = ""
     if report.get("probe_results"):
         prows = "".join(
-            f"<tr><td><code>{html.escape(r['check'])}</code></td>"
+            f"<tr><td><code>{html.escape(r.get('config', ''))} {html.escape(r.get('root', ''))} {html.escape(r['check'])}</code></td>"
             f"<td><span class='badge {'low' if r['status'] == 'PASS' else 'critical'}'>{html.escape(r['status'])}</span></td>"
             f"<td>{html.escape(r['detail'])}</td></tr>"
             for r in report["probe_results"]
@@ -910,11 +946,12 @@ def render_html(report: dict, lang: str = "ko") -> str:
     <div class="meta">{t['client']}: <strong>{html.escape(report['client'])}</strong> · {t['generated']}: {html.escape(report['generated_at'])} · {t['files']}: {int(report['files_scanned'])} · {t['servers']}: {int(report['mcp_servers_checked'])}</div>
   </div><div class="grade-box"><div class="g">{html.escape(grade)}</div><div class="s">{t['score']} {int(report['risk_score'])} / 100</div></div></header>
   <div class="grid">
-    <div class="kpi"><small>{t['kpi_total']}</small><strong>{len(report['findings'])}</strong></div>
+    <div class="kpi"><small>{t['kpi_total']}</small><strong>{sum(map(int, counts.values()))}</strong></div>
     <div class="kpi"><small>{t['kpi_crit']}</small><strong style="color:#b91c1c">{int(counts['CRITICAL'])}</strong></div>
     <div class="kpi"><small>{t['kpi_high']}</small><strong style="color:#c2410c">{int(counts['HIGH'])}</strong></div>
     <div class="kpi"><small>{t['kpi_med']}</small><strong style="color:#b45309">{int(counts['MEDIUM'])}</strong></div>
   </div>
+  {coverage_section}
   {diff_section}
   <section><h2>{t['asi_head']}</h2><div class="asi-grid">{asi_cells}</div></section>
   {probe_section}
@@ -926,7 +963,10 @@ def render_html(report: dict, lang: str = "ko") -> str:
 
 
 def scan_v210(paths: list[Path], start_idx: int) -> tuple[list[Finding], int]:
-    docs = [v210.load_config(p) for p in paths]
+    return _scan_documents([v210.load_config(p) for p in paths], start_idx)
+
+
+def _scan_documents(docs: list[dict], start_idx: int) -> tuple[list[Finding], int]:
     rows = v210.audit_configs(docs, start_idx=start_idx)
     out = [Finding(**row) for row in rows]
     covered = {(f.location.partition("]")[0] + "]", f.rule_id) for f in out}
@@ -972,10 +1012,11 @@ def run_audit(
 ) -> dict:
     findings, files_scanned, scan_meta = scan_workspace_with_meta(workspace)
     paths = ([mcp_config] if mcp_config is not None else []) + list(extra_mcp_configs)
-    mcp_findings, mcp_servers_checked = scan_v210(paths, start_idx=len(findings) + 1)
+    docs = [v210.load_config(p) for p in paths]
+    scan_meta["mcp_structural_check"] = "PERFORMED" if docs else "SKIP"
+    mcp_findings, mcp_servers_checked = _scan_documents(docs, start_idx=len(findings) + 1)
     findings.extend(mcp_findings)
 
-    score, grade = compute_score(findings)
     counts = {sev: sum(1 for f in findings if f.severity == sev) for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW")}
     # Reflect truncated static hits in aggregate severity counts & max severity seen.
     all_static = scan_meta.get("all_severity_counts") or {}
@@ -991,6 +1032,7 @@ def run_audit(
             max_sev_seen = mf.severity
     scan_meta["max_severity_seen"] = max_sev_seen
     scan_meta["aggregate_severity_counts"] = agg_counts
+    score, grade = _score_counts(agg_counts)
     f_dicts = [dataclasses.asdict(f) for f in findings]
     report: dict = {
         "tool_version": VERSION,
@@ -1012,7 +1054,7 @@ def run_audit(
     if baseline_path is not None:
         report["baseline_diff"] = compute_baseline_diff(f_dicts, baseline_path)
     if probe_sandbox:
-        report["probe_results"] = run_probe_sandbox(mcp_config)
+        report["probe_results"], scan_meta["probe_coverage"] = _probe_documents(docs)
     return report
 
 
@@ -1041,7 +1083,8 @@ def main(argv: list[str] | None = None) -> int:
     if "--fix-preview" in argv:
         return v210.main(argv)
     parser = argparse.ArgumentParser(description="Generate an executive AI Agent & MCP Security Audit HTML report.")
-    parser.add_argument("--workspace", required=True, type=Path)
+    parser.add_argument("--workspace", required=True, type=Path,
+                        help="Static file scan only. Structural MCP checks require explicit --mcp-config paths.")
     parser.add_argument("--mcp-config", type=Path, action="append", default=[],
                         help="Repeat for each MCP configuration, in stable order.")
     parser.add_argument("--client", default="Client Workspace")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Offline MCP configuration checks for agent-audit-kit 2.1.0, Python 3.11+.
+"""Offline MCP configuration checks for agent-audit-kit 2.3.0, Python 3.11+.
 
 All public findings have the fields of agent_audit_pro.Finding. Only trusted
 rule text and positional identifiers are serialized. No DNS, interpolation,
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-VERSION = "2.1.0"
+VERSION = "2.3.0"
 MAX_FILE_BYTES = 512 * 1024
 ROOTS = ("mcpServers", "servers")
 URL_KEYS = ("url", "endpoint", "serverUrl", "serverURL", "httpUrl", "httpURL")
@@ -63,9 +63,13 @@ def _check_tree(value, depth=0):
 
 def validate_config(config: dict) -> None:
     """Reject ambiguous input instead of silently treating it as a clean scan."""
+    _check_tree(config)
+    _validate_servers(config)
+
+
+def _validate_servers(config: dict) -> None:
     if not isinstance(config, dict) or not any(key in config for key in ROOTS):
         _reject()
-    _check_tree(config)
     for root in ROOTS:
         servers = config.get(root, {})
         if not isinstance(servers, dict):
@@ -92,15 +96,20 @@ def validate_config(config: dict) -> None:
                 _reject()
 
 
+def load_strict_json(raw: bytes, max_bytes: int):
+    if len(raw) > max_bytes:
+        _reject()
+    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique, parse_constant=_reject)
+    _check_tree(doc)
+    return doc
+
+
 def loads_config(raw: str | bytes) -> dict:
     try:
         if isinstance(raw, str):
             raw = raw.encode("utf-8")
-        if len(raw) > MAX_FILE_BYTES:
-            _reject()
-        doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique,
-                         parse_constant=_reject)
-        validate_config(doc)
+        doc = load_strict_json(raw, MAX_FILE_BYTES)
+        _validate_servers(doc)
         return doc
     except (ValueError, RecursionError, OverflowError):
         pass
@@ -189,7 +198,7 @@ _PRIVATE = tuple(map(ip.ip_network, (
     "169.254.0.0/16", "0.0.0.0/8", "fc00::/7", "fe80::/10", "::/128",
 )))
 _METADATA = frozenset(map(ip.ip_address, (
-    "169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fd20:ce::254",
+    "169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254", "fd20:ce::254",
 )))
 _NUMBER = re.compile(r"(?:[0-9]+|0[xX][0-9a-fA-F]*)")
 
@@ -263,7 +272,7 @@ def classify_host(raw: str) -> str:
         kind = "public"
         if host == "localhost":
             kind = "loopback"
-        elif host == "metadata.google.internal":
+        elif host in {"metadata.google.internal", "metadata.goog"}:
             kind = "metadata"
         elif host == "*":
             kind = "internal"
